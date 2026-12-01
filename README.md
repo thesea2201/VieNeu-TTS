@@ -12,6 +12,9 @@
 
 **VieNeu-TTS** is the next generation of on-device Vietnamese TTS: **10,000+ hours** of bilingual training, **instant voice cloning**, a dedicated **Podcast/Conversation** mode, and **extremely fast** — real-time streaming with first audio in ~115 ms, **RTF ≈ 0.01–0.02** batched on a consumer GPU (RTX 3060), ~2× real-time on a plain CPU ([benchmarks](#benchmarks)).
 
+> [!NOTE]
+> **Apple Silicon (M1/M2/M3/M4)**: this fork ships a greenfield **MLX backend** running the full pipeline on the Apple GPU — RTF ~0.018 on an M1 (~54x realtime, ~9 min of audio rendered in ~10 s). See [MLX_APPLE_SILICON.md](MLX_APPLE_SILICON.md) / [bản tiếng Việt](MLX_APPLE_SILICON.vi.md).
+
 > [!IMPORTANT]
 > **🦜 VieNeu-TTS v4 — available on [vieneu.io](https://www.vieneu.io)**
 >
