@@ -113,6 +113,12 @@ watermark = [
     "resemble-perth>=1.0.1",
 ]
 
+# v3 Turbo on Apple Silicon (MLX backend). Install with: pip install vieneu[mlx]
+mlx = [
+    "mlx==0.32.4; sys_platform == 'darwin'",
+    "mlx-lm==0.32.2; sys_platform == 'darwin'",
+]
+
 # v3 Turbo on CUDA (PyTorch backend) — what the docker/Dockerfile.gpu image installs.
 # Install with: uv sync --extra cuda   (or: pip install vieneu[cuda])
 cuda = [

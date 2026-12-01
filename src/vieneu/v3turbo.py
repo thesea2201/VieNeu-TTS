@@ -171,7 +171,19 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
             dev_type = "cuda" if "cuda" in str(device).lower() else str(device).lower()
         use_onnx = backend == "onnx" or (backend == "auto" and dev_type == "cpu")
 
-        if use_onnx:
+        if backend == "mlx":
+            # Apple-native backend: the autoregressive LM runs in MLX on the
+            # Apple GPU; the MOSS codec remains on torch-free ONNX/CPU.
+            from ._v3_turbo_engine.mlx_runtime import MlxV3Engine
+            logger.info(f"⏳ Loading VieNeu-TTS v3 Turbo (MLX/Apple Silicon) from: {backbone_repo}/{model_subfolder} ...")
+            self.engine = MlxV3Engine(
+                checkpoint_path=backbone_repo,
+                model_subfolder=model_subfolder,
+                dtype=dtype if str(dtype).lower() != "auto" else "float32",
+                threads=threads,
+            )
+            self.backend = "mlx"
+        elif use_onnx:
             # Torch-free CPU engine. Reads its ONNX graphs from `onnx_subfolder` in the
             # model repo (uploaded separately).
             from ._v3_turbo_engine.onnx_runtime_lite import OnnxV3LiteEngine
@@ -563,7 +575,10 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
         Output order always matches ``chunks``.
         """
         n = len(chunks)
-        engine = self._get_batch_engine() if (batch_size > 1 and n > 1) else None
+        if self.backend == "mlx":
+            engine = self.engine if (batch_size > 1 and n > 1) else None
+        else:
+            engine = self._get_batch_engine() if (batch_size > 1 and n > 1) else None
         # A single chunk (or batch_size=1) used to take the single-sequence
         # engine. On CUDA the batch engine's fused CUDA graph beats it even
         # at B=1 — measured 2.3 s → 0.38 s for one sentence — so every chunk
@@ -586,7 +601,8 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
 
         order = sorted(range(n), key=lambda i: len(phs[i]))
         wavs = [None] * n
-        for i in range(0, n, batch_size):
+
+        def _group_items(i):
             idxs = order[i:i + batch_size]
             reqs = [{
                 "phonemes": phs[j],
@@ -596,7 +612,25 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
             # Trần chung cho cả group = trần của row dài nhất — group đã được
             # bucket theo độ dài phoneme nên trần vẫn sát với từng row.
             group_cap = max(max_expected_frames(phs[j]) for j in idxs)
-            for j, w in zip(idxs, engine.generate_batch(reqs, **_cap_frames(sampling, group_cap))):
+            return idxs, reqs, _cap_frames(sampling, group_cap)
+
+        if self.backend == "mlx":
+            # With the MLX GPU codec, generation and decoding share one device and
+            # concurrent execution measurably inflates the latency-bound generation
+            # chain, so decode runs synchronously right after each group's
+            # generation. The GPU codec is fast enough (~5 ms per audio second)
+            # that the serial overlap loss is small compared to the CPU codec.
+            for i in range(0, n, batch_size):
+                idxs, reqs, group_sampling = _group_items(i)
+                frames = engine.generate_frames_batch(reqs, **group_sampling)
+                group_wavs = engine.decode_frames_batch([np.asarray(f) for f in frames])
+                for local_idx, wav_idx in enumerate(idxs):
+                    wavs[wav_idx] = group_wavs[local_idx]
+            return wavs
+
+        for i in range(0, n, batch_size):
+            idxs, reqs, group_sampling = _group_items(i)
+            for j, w in zip(idxs, engine.generate_batch(reqs, **group_sampling)):
                 wavs[j] = w
         return wavs
 

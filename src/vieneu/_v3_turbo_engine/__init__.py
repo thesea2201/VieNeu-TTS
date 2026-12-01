@@ -10,6 +10,7 @@ __all__ = [
     "VieNeuV3TurboForTTS",
     "VieNeuTTSv3Turbo",
     "OnnxV3LiteEngine",
+    "MlxV3Engine",
 ]
 
 
@@ -26,4 +27,7 @@ def __getattr__(name):  # PEP 562 lazy attribute import
     if name == "OnnxV3LiteEngine":
         from .onnx_runtime_lite import OnnxV3LiteEngine
         return OnnxV3LiteEngine
+    if name == "MlxV3Engine":
+        from .mlx_runtime import MlxV3Engine
+        return MlxV3Engine
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
