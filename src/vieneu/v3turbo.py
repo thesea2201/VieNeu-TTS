@@ -13,6 +13,7 @@ natural style. The argument is still accepted everywhere for backward compatibil
 but it is ignored.
 """
 import logging
+import os
 import threading
 from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Tuple, Union
@@ -626,6 +627,18 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
                 group_wavs = engine.decode_frames_batch([np.asarray(f) for f in frames])
                 for local_idx, wav_idx in enumerate(idxs):
                     wavs[wav_idx] = group_wavs[local_idx]
+            # The MLX memory pool grows to the high-water mark of every shape it
+            # has ever served and never releases (~6 GB after a few mixed-shape
+            # jobs, which is what OOM-killed long-running services on 16 GB
+            # Macs). Kernels stay compiled across clear_cache(); only the memory
+            # pool is returned, so steady-state speed is unaffected while peak
+            # RSS stays bounded. VIENEU_MLX_KEEP_CACHE=1 disables this.
+            if not os.getenv("VIENEU_MLX_KEEP_CACHE"):
+                try:
+                    import mlx.core as mx
+                    mx.clear_cache()
+                except Exception:
+                    pass
             return wavs
 
         for i in range(0, n, batch_size):
