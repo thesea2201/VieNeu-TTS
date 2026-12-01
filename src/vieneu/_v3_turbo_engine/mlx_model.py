@@ -248,14 +248,22 @@ class VieNeuV3TurboMLX(nn.Module):
         packed_layers = []
         n_kv = int(self.config["num_key_value_heads"])
         head_dim = int(self.config.get("head_dim", 64))
+        # KV cache is kept in fp16 regardless of the compute dtype: every decode
+        # step rewrites the padded cache through a full-tensor copy whose cost is
+        # pure memory bandwidth, so halving the bytes halves the dominant
+        # per-step cost. fp16 caches are standard practice (llama.cpp default);
+        # attention reads cast back to the compute dtype inside the same fused
+        # kernel pipeline. VIENEU_MLX_KV_FP32 restores fp32 for validation.
+        import os as _os
+        kv_dtype = self.dtype if _os.getenv("VIENEU_MLX_KV_FP32") else mx.float16
         for layer_idx in range(self.num_hidden_layers):
-            k = mx.zeros((batch, n_kv, int(max_len), head_dim), dtype=self.dtype)
-            v = mx.zeros((batch, n_kv, int(max_len), head_dim), dtype=self.dtype)
+            k = mx.zeros((batch, n_kv, int(max_len), head_dim), dtype=kv_dtype)
+            v = mx.zeros((batch, n_kv, int(max_len), head_dim), dtype=kv_dtype)
             for b in range(batch):
                 keys, values = caches[b][layer_idx].keys_and_values()
                 t = int(keys.shape[2])
-                k[b:b + 1, :, :t, :] = keys
-                v[b:b + 1, :, :t, :] = values
+                k[b:b + 1, :, :t, :] = keys.astype(k.dtype)
+                v[b:b + 1, :, :t, :] = values.astype(v.dtype)
             packed_layers.append({"k": k, "v": v})
         return {"layers": packed_layers, "positions": mx.array(lengths, dtype=mx.int32), "max_len": int(max_len)}
 
@@ -291,12 +299,69 @@ class VieNeuV3TurboMLX(nn.Module):
         attn_bias = mx.where(valid, mx.zeros_like(valid, dtype=self.dtype),
                              mx.full_like(valid, -1.0e9, dtype=self.dtype))[:, None, None, :]
 
-        for layer, packed in zip(self.semantic_backbone.layers, state["layers"]):
+        fused = getattr(self, "_fused_decode_weights", None)
+        # Fused qkv/gate-up GEMMs measured no faster on M1 (the skinny single-token
+        # GEMM shape dominates, not launch count), so fusion is opt-in for
+        # experimentation only.
+        if not os.getenv("VIENEU_MLX_FUSION"):
+            fused = []
+        if fused is None:
+            # q/k/v projections concatenated into one GEMM and gate/up into one
+            # GEMM. The decode step is dominated by kernel-launch cost, so three
+            # projections per layer become one and two MLP projections become one.
+            fused = []
+            for layer in self.semantic_backbone.layers:
+                attn = layer.self_attn
+                wqkv = mx.concatenate([attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight], axis=0)
+                wgu = mx.concatenate([layer.mlp.gate_proj.weight, layer.mlp.up_proj.weight], axis=0)
+                fused.append({"wqkv": wqkv, "wgu": wgu})
+            mx.eval(*[t for f in fused for t in f.values()])
+            self._fused_decode_weights = fused
+
+        if not fused:
+            for layer, packed in zip(self.semantic_backbone.layers, state["layers"]):
+                attn = layer.self_attn
+                h = layer.input_layernorm(x)
+                queries = attn.q_norm(attn.q_proj(h).reshape(batch, 1, attn.n_heads, -1)).transpose(0, 2, 1, 3)
+                keys = attn.k_norm(attn.k_proj(h).reshape(batch, 1, attn.n_kv_heads, -1)).transpose(0, 2, 1, 3)
+                values = attn.v_proj(h).reshape(batch, 1, attn.n_kv_heads, -1).transpose(0, 2, 1, 3)
+                queries = attn.rope(queries, offset=positions)
+                keys = attn.rope(keys, offset=positions)
+                cache_indices = mx.broadcast_to(
+                    positions.reshape(batch, 1, 1, 1),
+                    (batch, attn.n_kv_heads, 1, keys.shape[-1]),
+                )
+                packed["k"] = mx.put_along_axis(packed["k"], cache_indices, keys.astype(packed["k"].dtype), axis=2)
+                packed["v"] = mx.put_along_axis(packed["v"], cache_indices, values.astype(packed["v"].dtype), axis=2)
+                if packed["k"].dtype != queries.dtype:
+                    att_out = mx.fast.scaled_dot_product_attention(
+                        queries.astype(packed["k"].dtype), packed["k"], packed["v"],
+                        scale=attn.scale, mask=attn_bias.astype(packed["k"].dtype) if attn_bias.dtype != packed["k"].dtype else attn_bias,
+                    ).astype(queries.dtype)
+                else:
+                    att_out = mx.fast.scaled_dot_product_attention(
+                        queries, packed["k"], packed["v"], scale=attn.scale, mask=attn_bias
+                    )
+                att_out = att_out.transpose(0, 2, 1, 3).reshape(batch, 1, -1)
+                x = x + attn.o_proj(att_out)
+                h2 = layer.post_attention_layernorm(x)
+                x = x + layer.mlp.down_proj(nn.silu(layer.mlp.gate_proj(h2)) * layer.mlp.up_proj(h2))
+            state["positions"] = positions + 1
+            out = self.semantic_backbone.norm(x)
+            mx.eval(out)
+            return out[:, -1]
+        for layer, packed, fw in zip(self.semantic_backbone.layers, state["layers"], fused):
             attn = layer.self_attn
             h = layer.input_layernorm(x)
-            queries = attn.q_norm(attn.q_proj(h).reshape(batch, 1, attn.n_heads, -1)).transpose(0, 2, 1, 3)
-            keys = attn.k_norm(attn.k_proj(h).reshape(batch, 1, attn.n_kv_heads, -1)).transpose(0, 2, 1, 3)
-            values = attn.v_proj(h).reshape(batch, 1, attn.n_kv_heads, -1).transpose(0, 2, 1, 3)
+            qkv = h @ fw["wqkv"].T
+            qsize = attn.n_heads * attn.head_dim if hasattr(attn, "head_dim") else qkv.shape[-1] - 2 * (attn.n_kv_heads * 64)
+            ksize = attn.n_kv_heads * 64
+            q_flat = qkv[:, :, :qsize]
+            k_flat = qkv[:, :, qsize:qsize + ksize]
+            v_flat = qkv[:, :, qsize + ksize:]
+            queries = attn.q_norm(q_flat.reshape(batch, 1, attn.n_heads, -1)).transpose(0, 2, 1, 3)
+            keys = attn.k_norm(k_flat.reshape(batch, 1, attn.n_kv_heads, -1)).transpose(0, 2, 1, 3)
+            values = v_flat.reshape(batch, 1, attn.n_kv_heads, -1).transpose(0, 2, 1, 3)
             queries = attn.rope(queries, offset=positions)
             keys = attn.rope(keys, offset=positions)
 
@@ -304,16 +369,27 @@ class VieNeuV3TurboMLX(nn.Module):
                 positions.reshape(batch, 1, 1, 1),
                 (batch, attn.n_kv_heads, 1, keys.shape[-1]),
             )
-            packed["k"] = mx.put_along_axis(packed["k"], cache_indices, keys, axis=2)
-            packed["v"] = mx.put_along_axis(packed["v"], cache_indices, values, axis=2)
+            packed["k"] = mx.put_along_axis(packed["k"], cache_indices, keys.astype(packed["k"].dtype), axis=2)
+            packed["v"] = mx.put_along_axis(packed["v"], cache_indices, values.astype(packed["v"].dtype), axis=2)
 
-            att_out = mx.fast.scaled_dot_product_attention(
-                queries, packed["k"], packed["v"], scale=attn.scale, mask=attn_bias
-            )
+            if packed["k"].dtype != queries.dtype:
+                # fp16 cache: run attention in fp16 (softmax accumulates fp32 inside
+                # the fused kernel) instead of casting the whole cache back to fp32,
+                # which would re-introduce the full-cache copy this avoids.
+                att_out = mx.fast.scaled_dot_product_attention(
+                    queries.astype(packed["k"].dtype), packed["k"], packed["v"],
+                    scale=attn.scale, mask=attn_bias.astype(packed["k"].dtype) if attn_bias.dtype != packed["k"].dtype else attn_bias,
+                ).astype(queries.dtype)
+            else:
+                att_out = mx.fast.scaled_dot_product_attention(
+                    queries, packed["k"], packed["v"], scale=attn.scale, mask=attn_bias
+                )
             att_out = att_out.transpose(0, 2, 1, 3).reshape(batch, 1, -1)
             x = x + attn.o_proj(att_out)
             h2 = layer.post_attention_layernorm(x)
-            x = x + layer.mlp.down_proj(nn.silu(layer.mlp.gate_proj(h2)) * layer.mlp.up_proj(h2))
+            gateup = h2 @ fw["wgu"].T
+            half = gateup.shape[-1] // 2
+            x = x + layer.mlp.down_proj(nn.silu(gateup[:, :, :half]) * gateup[:, :, half:])
 
         state["positions"] = positions + 1
         out = self.semantic_backbone.norm(x)
