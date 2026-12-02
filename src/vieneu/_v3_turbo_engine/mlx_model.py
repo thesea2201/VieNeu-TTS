@@ -235,13 +235,12 @@ class VieNeuV3TurboMLX(nn.Module):
 
     # ── batched semantic decode (one token per sequence) ─────────────────────
     def make_batched_semantic_cache(self, caches: List[List[KVCache]], max_len: int) -> Dict:
-        """Pack per-sequence semantic KV caches into padded batch tensors.
+        """Pack per-sequence semantic KV caches for batched one-token decode.
 
-        Acoustic batching is trivial because its cache lengths are identical;
-        semantic cache lengths are prompt-dependent. For one-token decode steps
-        we can still batch the expensive projections/MLPs by right-padding KV
-        caches and masking padded positions in attention. ``max_len`` should
-        cover prompt length + the number of generation steps.
+        The default layout is the padded full cache. An opt-in two-part layout
+        (immutable prompt prefix plus a generated tail, combined in attention
+        score space) is available via VIENEU_MLX_TWO_PART_KV=1; end-to-end
+        measurement on M1 did not beat the padded full-cache layout.
         """
         batch = len(caches)
         lengths = np.array([caches[b][0].offset for b in range(batch)], dtype=np.int32)
@@ -256,6 +255,42 @@ class VieNeuV3TurboMLX(nn.Module):
         # kernel pipeline. VIENEU_MLX_KV_FP32 restores fp32 for validation.
         import os as _os
         kv_dtype = self.dtype if _os.getenv("VIENEU_MLX_KV_FP32") else mx.float16
+        two_part = _os.getenv("VIENEU_MLX_TWO_PART_KV", "0").strip().lower() not in {"0", "false", "off", "no"}
+
+        if two_part:
+            prefix_len = int(lengths.max()) if batch else 0
+            prefix_positions = mx.arange(prefix_len, dtype=mx.int32)
+            lengths_mx = mx.array(lengths, dtype=mx.int32)
+            if batch and int(lengths.min()) == prefix_len:
+                prefix_mask = None
+            else:
+                prefix_valid = prefix_positions[None, :] < lengths_mx[:, None]
+                mask_shape = (batch, 1, 1, 1, prefix_len)
+                prefix_mask = mx.where(
+                    prefix_valid.reshape(batch, 1, 1, 1, prefix_len),
+                    mx.zeros(mask_shape, dtype=kv_dtype),
+                    mx.full(mask_shape, -1.0e9, dtype=kv_dtype),
+                )
+            for layer_idx in range(self.num_hidden_layers):
+                k_prefix = mx.zeros((batch, n_kv, prefix_len, head_dim), dtype=kv_dtype)
+                v_prefix = mx.zeros((batch, n_kv, prefix_len, head_dim), dtype=kv_dtype)
+                for b in range(batch):
+                    keys, values = caches[b][layer_idx].keys_and_values()
+                    t = int(keys.shape[2])
+                    k_prefix[b:b + 1, :, :t, :] = keys.astype(kv_dtype)
+                    v_prefix[b:b + 1, :, :t, :] = values.astype(kv_dtype)
+                packed_layers.append({
+                    "k_prefix": k_prefix, "v_prefix": v_prefix,
+                    "k_tail": None, "v_tail": None,
+                })
+            return {
+                "layers": packed_layers,
+                "positions": lengths_mx,
+                "prefix_lengths": lengths_mx,
+                "prefix_mask": prefix_mask,
+                "max_len": int(max_len),
+            }
+
         for layer_idx in range(self.num_hidden_layers):
             k = mx.zeros((batch, n_kv, int(max_len), head_dim), dtype=kv_dtype)
             v = mx.zeros((batch, n_kv, int(max_len), head_dim), dtype=kv_dtype)
@@ -272,19 +307,68 @@ class VieNeuV3TurboMLX(nn.Module):
     def subset_batched_semantic_cache(state: Dict, indices: List[int]) -> Dict:
         """Select active rows from a packed semantic cache."""
         idx = mx.array(indices, dtype=mx.int32)
-        return {
-            "layers": [{"k": layer["k"][idx], "v": layer["v"][idx]} for layer in state["layers"]],
+        layers = []
+        for layer in state["layers"]:
+            layers.append({
+                name: (None if value is None else value[idx])
+                for name, value in layer.items()
+            })
+        out = {
+            "layers": layers,
             "positions": state["positions"][idx],
             "max_len": state["max_len"],
         }
+        for name in ("prefix_lengths", "prefix_mask"):
+            if name in state:
+                out[name] = None if state[name] is None else state[name][idx]
+        return out
+
+    @staticmethod
+    def _append_two_part_kv(packed: Dict, keys: mx.array, values: mx.array) -> None:
+        dtype = packed["k_prefix"].dtype
+        keys = keys.astype(dtype)
+        values = values.astype(dtype)
+        if packed["k_tail"] is None:
+            packed["k_tail"] = keys
+            packed["v_tail"] = values
+        else:
+            packed["k_tail"] = mx.concatenate([packed["k_tail"], keys], axis=2)
+            packed["v_tail"] = mx.concatenate([packed["v_tail"], values], axis=2)
+
+    @staticmethod
+    def _two_part_attention(attn, queries: mx.array, packed: Dict, prefix_mask: mx.array) -> mx.array:
+        k_prefix = packed["k_prefix"]
+        v_prefix = packed["v_prefix"]
+        k_tail = packed["k_tail"]
+        v_tail = packed["v_tail"]
+        cache_dtype = k_prefix.dtype
+        q = queries.astype(cache_dtype) if queries.dtype != cache_dtype else queries
+        batch, n_heads, _, head_dim = q.shape
+        n_kv = k_prefix.shape[1]
+        group = n_heads // n_kv
+        qg = q.reshape(batch, n_kv, group, 1, head_dim)
+
+        s_prefix = (qg @ k_prefix.transpose(0, 1, 3, 2)[:, :, None, :, :]) * attn.scale
+        if prefix_mask is not None:
+            s_prefix = s_prefix + prefix_mask
+        s_tail = (qg @ k_tail.transpose(0, 1, 3, 2)[:, :, None, :, :]) * attn.scale
+        scores = mx.concatenate([s_prefix, s_tail], axis=-1)
+        probs = mx.softmax(scores.astype(mx.float32), axis=-1)
+        if probs.dtype != cache_dtype:
+            probs = probs.astype(cache_dtype)
+
+        prefix_len = int(k_prefix.shape[2])
+        out = probs[..., :prefix_len] @ v_prefix[:, :, None, :, :]
+        out = out + probs[..., prefix_len:] @ v_tail[:, :, None, :, :]
+        out = out.reshape(batch, n_heads, 1, head_dim)
+        return out.astype(queries.dtype) if out.dtype != queries.dtype else out
 
     def decode_step_batched(self, input_embeds: mx.array, state: Dict) -> mx.array:
         """One semantic decode token for a batch of sequences.
 
-        This reproduces the Qwen3 layer math but uses packed padded KV caches.
-        It exists because the one-token step would otherwise be run once per
-        chunk; batching it amortizes the large projection/MLP kernel launches
-        across chunks even when their prompt lengths differ.
+        This reproduces the Qwen3 layer math over either the two-part cache or
+        the legacy padded cache. Batching amortizes the large projection/MLP
+        kernel launches across chunks even when their prompt lengths differ.
         """
         x = input_embeds.astype(self.dtype)
         batch, seq_len, _ = x.shape
@@ -292,12 +376,15 @@ class VieNeuV3TurboMLX(nn.Module):
             raise ValueError("decode_step_batched expects one token per sequence")
         positions = state["positions"]
         max_len = int(state["max_len"])
-        cache_positions = mx.arange(max_len, dtype=mx.int32)
-        # Valid cache slots are 0..position inclusive: the current token is
-        # inserted at exactly its zero-based sequence position before attention.
-        valid = cache_positions[None, :] <= positions[:, None]              # (B, Lmax)
-        attn_bias = mx.where(valid, mx.zeros_like(valid, dtype=self.dtype),
-                             mx.full_like(valid, -1.0e9, dtype=self.dtype))[:, None, None, :]
+        two_part = "prefix_mask" in state
+        attn_bias = None
+        if not two_part:
+            cache_positions = mx.arange(max_len, dtype=mx.int32)
+            # Valid cache slots are 0..position inclusive: the current token is
+            # inserted at exactly its zero-based sequence position before attention.
+            valid = cache_positions[None, :] <= positions[:, None]              # (B, Lmax)
+            attn_bias = mx.where(valid, mx.zeros_like(valid, dtype=self.dtype),
+                                 mx.full_like(valid, -1.0e9, dtype=self.dtype))[:, None, None, :]
 
         fused = getattr(self, "_fused_decode_weights", None)
         # Fused qkv/gate-up GEMMs measured no faster on M1 (the skinny single-token
@@ -327,21 +414,25 @@ class VieNeuV3TurboMLX(nn.Module):
                 values = attn.v_proj(h).reshape(batch, 1, attn.n_kv_heads, -1).transpose(0, 2, 1, 3)
                 queries = attn.rope(queries, offset=positions)
                 keys = attn.rope(keys, offset=positions)
-                cache_indices = mx.broadcast_to(
-                    positions.reshape(batch, 1, 1, 1),
-                    (batch, attn.n_kv_heads, 1, keys.shape[-1]),
-                )
-                packed["k"] = mx.put_along_axis(packed["k"], cache_indices, keys.astype(packed["k"].dtype), axis=2)
-                packed["v"] = mx.put_along_axis(packed["v"], cache_indices, values.astype(packed["v"].dtype), axis=2)
-                if packed["k"].dtype != queries.dtype:
-                    att_out = mx.fast.scaled_dot_product_attention(
-                        queries.astype(packed["k"].dtype), packed["k"], packed["v"],
-                        scale=attn.scale, mask=attn_bias.astype(packed["k"].dtype) if attn_bias.dtype != packed["k"].dtype else attn_bias,
-                    ).astype(queries.dtype)
+                if two_part:
+                    self._append_two_part_kv(packed, keys, values)
+                    att_out = self._two_part_attention(attn, queries, packed, state["prefix_mask"])
                 else:
-                    att_out = mx.fast.scaled_dot_product_attention(
-                        queries, packed["k"], packed["v"], scale=attn.scale, mask=attn_bias
+                    cache_indices = mx.broadcast_to(
+                        positions.reshape(batch, 1, 1, 1),
+                        (batch, attn.n_kv_heads, 1, keys.shape[-1]),
                     )
+                    packed["k"] = mx.put_along_axis(packed["k"], cache_indices, keys.astype(packed["k"].dtype), axis=2)
+                    packed["v"] = mx.put_along_axis(packed["v"], cache_indices, values.astype(packed["v"].dtype), axis=2)
+                    if packed["k"].dtype != queries.dtype:
+                        att_out = mx.fast.scaled_dot_product_attention(
+                            queries.astype(packed["k"].dtype), packed["k"], packed["v"],
+                            scale=attn.scale, mask=attn_bias.astype(packed["k"].dtype) if attn_bias.dtype != packed["k"].dtype else attn_bias,
+                        ).astype(queries.dtype)
+                    else:
+                        att_out = mx.fast.scaled_dot_product_attention(
+                            queries, packed["k"], packed["v"], scale=attn.scale, mask=attn_bias
+                        )
                 att_out = att_out.transpose(0, 2, 1, 3).reshape(batch, 1, -1)
                 x = x + attn.o_proj(att_out)
                 h2 = layer.post_attention_layernorm(x)
@@ -365,25 +456,29 @@ class VieNeuV3TurboMLX(nn.Module):
             queries = attn.rope(queries, offset=positions)
             keys = attn.rope(keys, offset=positions)
 
-            cache_indices = mx.broadcast_to(
-                positions.reshape(batch, 1, 1, 1),
-                (batch, attn.n_kv_heads, 1, keys.shape[-1]),
-            )
-            packed["k"] = mx.put_along_axis(packed["k"], cache_indices, keys.astype(packed["k"].dtype), axis=2)
-            packed["v"] = mx.put_along_axis(packed["v"], cache_indices, values.astype(packed["v"].dtype), axis=2)
-
-            if packed["k"].dtype != queries.dtype:
-                # fp16 cache: run attention in fp16 (softmax accumulates fp32 inside
-                # the fused kernel) instead of casting the whole cache back to fp32,
-                # which would re-introduce the full-cache copy this avoids.
-                att_out = mx.fast.scaled_dot_product_attention(
-                    queries.astype(packed["k"].dtype), packed["k"], packed["v"],
-                    scale=attn.scale, mask=attn_bias.astype(packed["k"].dtype) if attn_bias.dtype != packed["k"].dtype else attn_bias,
-                ).astype(queries.dtype)
+            if two_part:
+                self._append_two_part_kv(packed, keys, values)
+                att_out = self._two_part_attention(attn, queries, packed, state["prefix_mask"])
             else:
-                att_out = mx.fast.scaled_dot_product_attention(
-                    queries, packed["k"], packed["v"], scale=attn.scale, mask=attn_bias
+                cache_indices = mx.broadcast_to(
+                    positions.reshape(batch, 1, 1, 1),
+                    (batch, attn.n_kv_heads, 1, keys.shape[-1]),
                 )
+                packed["k"] = mx.put_along_axis(packed["k"], cache_indices, keys.astype(packed["k"].dtype), axis=2)
+                packed["v"] = mx.put_along_axis(packed["v"], cache_indices, values.astype(packed["v"].dtype), axis=2)
+
+                if packed["k"].dtype != queries.dtype:
+                    # fp16 cache: run attention in fp16 (softmax accumulates fp32 inside
+                    # the fused kernel) instead of casting the whole cache back to fp32,
+                    # which would re-introduce the full-cache copy this avoids.
+                    att_out = mx.fast.scaled_dot_product_attention(
+                        queries.astype(packed["k"].dtype), packed["k"], packed["v"],
+                        scale=attn.scale, mask=attn_bias.astype(packed["k"].dtype) if attn_bias.dtype != packed["k"].dtype else attn_bias,
+                    ).astype(queries.dtype)
+                else:
+                    att_out = mx.fast.scaled_dot_product_attention(
+                        queries, packed["k"], packed["v"], scale=attn.scale, mask=attn_bias
+                    )
             att_out = att_out.transpose(0, 2, 1, 3).reshape(batch, 1, -1)
             x = x + attn.o_proj(att_out)
             h2 = layer.post_attention_layernorm(x)
